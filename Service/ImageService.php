@@ -72,15 +72,23 @@ class ImageService implements \Subugoe\IIIFModel\Service\ImageServiceInterface
         $imageEntity = new Image();
         $imageEntity->setIdentifier($identifier);
 
+        $metadata = new \Imagick();
         try {
-            $image = $this->imagine->load($originalImage);
+            // Ping reads image headers without decoding the pixel raster.
+            // Streams also avoid buffering the complete original in PHP memory.
+            if (is_resource($originalImage)) {
+                $metadata->pingImageFile($originalImage);
+            } else {
+                $metadata->pingImageBlob($originalImage);
+            }
+            $metadata->setIteratorIndex(0);
+            $ppi = $metadata->getImageResolution();
+            $originalSize = new Box($metadata->getImageWidth(), $metadata->getImageHeight());
         } catch (\Exception) {
             throw new NotFoundHttpException(sprintf('Image with identifier %s not found', $imageEntity->getIdentifier()));
+        } finally {
+            $metadata->clear();
         }
-
-        $ppi = $image->getImagick()->getImageResolution();
-        $image = $image->strip();
-        $originalSize = $image->getSize();
         $sizeList = $this->imageConfiguration['zoom_levels'];
         $sizes = $this->getImageSizes($originalSize);
 
@@ -115,13 +123,32 @@ class ImageService implements \Subugoe\IIIFModel\Service\ImageServiceInterface
     }
 
     /**
-     * Stores the original image in a cache file.
-     *
      * @return false|string
      *
      * @throws FilesystemException
      */
     public function getOriginalFileContents(Image $image)
+    {
+        $stream = $this->getOriginalFileStream($image);
+        if ($stream === false) {
+            return false;
+        }
+
+        try {
+            return stream_get_contents($stream);
+        } finally {
+            fclose($stream);
+        }
+    }
+
+    /**
+     * The caller owns the returned stream and must close it after use.
+     *
+     * @return false|resource
+     *
+     * @throws FilesystemException
+     */
+    public function getOriginalFileStream(Image $image)
     {
         $document = $this->translator->getDocumentByImageId($image->getIdentifier());
         $filename = $this->getFilename($document, $image);
@@ -130,20 +157,26 @@ class ImageService implements \Subugoe\IIIFModel\Service\ImageServiceInterface
         $cacheFilesystem = $this->fileService->getCacheFilesystem();
         $originalImageCacheFile = sprintf('/orig/%s.%s', $image->getIdentifier(), $document->getImageFormat());
 
-        if ($this->imageConfiguration['originals_caching'] && !$cacheFilesystem->fileExists($originalImageCacheFile)) {
-            $sourceImage = $sourceFilesystem->read($filename);
-            $cacheFilesystem->write($originalImageCacheFile, $sourceImage);
-        }
-
         if ($cacheFilesystem->fileExists($originalImageCacheFile)) {
-            return $cacheFilesystem->read($originalImageCacheFile);
+            return $cacheFilesystem->readStream($originalImageCacheFile);
         }
 
         if (!$sourceFilesystem->fileExists($filename)) {
             return false;
         }
 
-        return $sourceFilesystem->read($filename);
+        $stream = $sourceFilesystem->readStream($filename);
+        if ($this->imageConfiguration['originals_caching']) {
+            try {
+                $cacheFilesystem->writeStream($originalImageCacheFile, $stream);
+            } finally {
+                fclose($stream);
+            }
+
+            return $cacheFilesystem->readStream($originalImageCacheFile);
+        }
+
+        return $stream;
     }
 
     public function process(Image $imageEntity): string
